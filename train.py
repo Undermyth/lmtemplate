@@ -48,9 +48,17 @@ parser.add_argument("--nan-dump-optimizer", action="store_true",
                     help="Also dump optimizer state on NaN (can be several GB; usually not needed)")
 
 # parallelism settings & infra optimization options
-parser.add_argument("--parallel", type=str, default="ddp", choices=["ddp", "zero1", "zero2"])
+parser.add_argument("--parallel", type=str, default="ddp", choices=["ddp", "fsdp"])
 parser.add_argument("--gradient-checkpoint", action="store_true")
 parser.add_argument("--offload-optimizer", action="store_true")
+parser.add_argument("--fsdp-reshard-after-forward", type=str, default="auto",
+                    choices=["auto", "true", "false"],
+                    help="FSDP2 parameter resharding policy after forward (fsdp only). "
+                         "auto: torch default (True for non-root modules, False for the root). "
+                         "true: maximal memory saving, one extra all-gather in backward. "
+                         "false: keep unsharded params between forward and backward, saving "
+                         "the backward all-gather at the cost of ~param-size extra memory. "
+                         "See README for the memory/throughput tradeoff.")
 
 # model scale spec: which size the network is built with (see model_0.4b.yaml /
 # model_1.3b.yaml). Resolved relative to cwd, then to the repo root.
@@ -68,7 +76,13 @@ parser.add_argument("--min-lr-frac", type=float, default=None, help="Override mi
 parser.add_argument("--weight-decay", type=float, default=None, help="Override weight_decay in YAML")
 parser.add_argument("--grad-clip", type=float, default=None, help="Override grad_clip in YAML")
 parser.add_argument("--warmup-ratio", type=float, default=None, help="Override warmup_ratio in YAML")
+parser.add_argument("--seed", type=int, default=None,
+                    help="Seed everything (torch/numpy/random) for reproducible init and data "
+                         "stream; leave unset to keep the previous unseeded behavior")
 args = parser.parse_args()
+
+if args.seed is not None:
+    L.seed_everything(args.seed, workers=True)
 
 # --resume-checkpoint latest: auto-resume from the newest checkpoint in --checkpoint-dir,
 # falling back to training from scratch if the dir is empty or missing.
@@ -222,18 +236,6 @@ if args.grad_clip is not None:
 if args.warmup_ratio is not None:
     optimize_config.warmup_ratio = args.warmup_ratio
 
-if args.parallel != "ddp" and args.optimizer == "muon" and optimize_config.grad_clip is not None:
-    raise RuntimeError("ZeRO with Muon does not support grad_clip currently")
-
-if args.parallel != "ddp" and args.nan_dump_dir:
-    print(
-        "[warn] --nan-dump-dir with ZeRO: Lightning's deepspeed strategy silently skips "
-        "NanTrap's gradient-checkpoint hooks (params/grads are partitioned across ranks); "
-        "only the loss/weight traps are reliable, so a missing grad dump does not mean the "
-        "gradients were NaN-free.",
-        flush=True,
-    )
-
 model = LanguageModel(
     model=model,
     tokenizer=tokenizer,
@@ -247,7 +249,9 @@ model = LanguageModel(
     optimize_config=optimize_config,
     use_gradient_checkpoint=args.gradient_checkpoint,
     use_parallel=True,
-    use_advanced_parallel=(args.parallel != "ddp"),
+    parallel=args.parallel,
+    fsdp_reshard_after_forward=None if args.fsdp_reshard_after_forward == "auto"
+    else (args.fsdp_reshard_after_forward == "true"),
     nan_dump_dir=args.nan_dump_dir,
     nan_dump_optimizer=args.nan_dump_optimizer,
     eval_tasks=args.eval_tasks.split(",") if args.eval_tasks else [],
@@ -316,66 +320,25 @@ eval_trainer_kwargs = (
     {"limit_val_batches": 0}
 )
 
-def ensure_deepspeed_zero_muon(parallel: str):
-    """Fail early with a readable message when ZeRO mode cannot get deepspeed's Muon support.
-
-    The `deepspeed.runtime.zero.muon` module exists since deepspeed 0.20.0; older (or missing)
-    installs make every ZeRO run crash deep inside optimizer construction.
-    """
-    try:
-        import deepspeed  # noqa: F401
-        from deepspeed.runtime.zero import muon  # noqa: F401
-    except ImportError as e:
-        raise RuntimeError(
-            f"`--parallel {parallel}` requires deepspeed >= 0.20.0 "
-            f"(module `deepspeed.runtime.zero.muon`); got {e.__class__.__name__}: {e}. "
-            "Install/upgrade deepspeed (e.g. `uv pip install 'deepspeed>=0.20.0'`), "
-            "or run with `--parallel ddp`."
-        ) from e
-
-
-if args.parallel != "ddp":
-    # load deepspeed basic configuration
-    import json
-
-    ensure_deepspeed_zero_muon(args.parallel)
-
-    from lightning.pytorch.strategies import DeepSpeedStrategy
-    # the template lives next to train.py; fall back to cwd for older layouts
-    deepspeed_json = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'deepspeed.json')
-    if not os.path.isfile(deepspeed_json):
-        deepspeed_json = 'deepspeed.json'
-    with open(deepspeed_json, 'r') as f:
-        deepspeed_config = json.load(f)
-
-    zero_cfg = deepspeed_config.get("zero_optimization")
-    if not isinstance(zero_cfg, dict):
-        raise RuntimeError(f"deepspeed.json ({deepspeed_json}): missing 'zero_optimization' section")
-    stage = zero_cfg.get("stage")
-    if stage not in (1, 2):
-        raise RuntimeError(
-            f"deepspeed.json ({deepspeed_json}): zero_optimization.stage must be 1 or 2, got {stage!r}"
-        )
-
-    # update with cmd args
-    expected_stage = {"zero1": 1, "zero2": 2}[args.parallel]
-    if stage != expected_stage:
-        print(f"[deepspeed] overriding zero_optimization.stage {stage} -> {expected_stage} "
-              f"(from --parallel {args.parallel})", flush=True)
-    zero_cfg["stage"] = expected_stage
-    # keep the engine's bookkeeping batch size in sync with the real micro batch size
-    deepspeed_config["train_micro_batch_size_per_gpu"] = args.micro_batch_size
-
-    if args.offload_optimizer:
-        zero_cfg.setdefault("offload_optimizer", {"device": "cpu", "pin_memory": True})
-    else:
-        # optimizer offload is opt-in via --offload-optimizer; remove any stale entry from the json
-        zero_cfg.pop("offload_optimizer", None)
-
-    strategy = DeepSpeedStrategy(config=deepspeed_config, timeout=datetime.timedelta(hours=2))
+if args.parallel == "fsdp":
+    # FSDP2 (torch fully_shard / DTensor) via Lightning's ModelParallelStrategy.
+    # - tensor_parallel_size=1: pure data parallelism (the "auto" default would
+    #   split every GPU into a TP group);
+    # - save_distributed_checkpoint=False: full single-file .ckpt on rank 0,
+    #   matching the existing ModelCheckpoint / resume / test.py flow.
+    from lightning.pytorch.strategies import ModelParallelStrategy
+    strategy = ModelParallelStrategy(
+        data_parallel_size=args.ngpus,
+        tensor_parallel_size=1,
+        save_distributed_checkpoint=False,
+        timeout=datetime.timedelta(hours=2),
+    )
 else:
     from lightning.pytorch.strategies import DDPStrategy
     strategy = DDPStrategy(timeout=datetime.timedelta(hours=2))
+
+if args.offload_optimizer:
+    raise RuntimeError("--offload-optimizer is a ZeRO-only option; it is not supported with --parallel fsdp")
 
 trainer = L.Trainer(
     max_epochs=1,

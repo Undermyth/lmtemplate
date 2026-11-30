@@ -28,6 +28,14 @@ min_lr_frac: 0.001
 weight_decay: 0.1
 grad_clip: null          # null 表示不使用 gradient clipping
 
+# --- dion Muon 超参（可选；不写时使用以下默认值） ---
+# muon 实现已统一为 dion (microsoft/dion) 的 Muon：DDP 与 FSDP 共用同一实现。
+# nesterov=true + spectral_norm 缩放是对齐旧版 muon.py（official MuonWithAuxAdam）
+# 数值行为的经验最优组合；对齐实验见 parity_fsdp.py。
+muon_nesterov: true
+muon_adjust_lr: spectral_norm   # spectral_norm | rms_norm | null(不缩放)
+muon_use_polar_express: true    # Newton-Schulz 使用 dion 的 Polar Express 调度
+
 # --- Parameter groups (ordered, first-match-wins) ---
 param_groups:
 

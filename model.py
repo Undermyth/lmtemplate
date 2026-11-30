@@ -3,17 +3,16 @@ from dataclasses import asdict
 from typing import List, Literal, Optional
 
 import lightning as L
-import lm_eval  # type: ignore
+import lm_eval
 import torch
-from lm_eval.models.huggingface import HFLM  # type: ignore
-from lm_eval.tasks import TaskManager  # type: ignore
+from lm_eval.models.huggingface import HFLM
+from lm_eval.tasks import TaskManager
 from rich.pretty import pprint
 from torch.utils.data import DataLoader
 
 from data.stream_parquet import StreamingParquet
-from module.modeling import ModelForCausalLM 
-from muon import MuonWithAuxAdam as DDPMuonWithAdam
-from muon import SingleDeviceMuonWithAuxAdam
+from module.modeling import ModelForCausalLM
+from dion import Muon as DionMuon
 from nan_tracer import NanTrapMixin
 from optim_utils import (
     OptimizerConfig,
@@ -21,30 +20,6 @@ from optim_utils import (
     validate_param_coverage,
 )
 from train_utils import create_warmup_cosine_scheduler, get_optimizer_steps
-
-
-# ZeRO + Muon needs the muon optimizer module introduced in deepspeed 0.20.0.
-# Keep deepspeed imports lazy so that plain DDP runs do not hard-require deepspeed.
-DEEPSPEED_ZERO_MUON_MIN_VERSION = "0.20.0"
-
-
-def _load_zero_muon_optimizer():
-    """Lazily import deepspeed's ZeRO Muon optimizer with a readable error message.
-
-    Called only from the ZeRO branch of ``build_muon_optimizers`` so that environments
-    without (or with an older) deepspeed can still train in DDP mode.
-    """
-    try:
-        from deepspeed.runtime.zero.muon.muon_optimizer import MuonWithAuxAdam as ZeroMuonWithAuxAdam
-    except ImportError as e:
-        raise RuntimeError(
-            f"ZeRO + Muon requires deepspeed >= {DEEPSPEED_ZERO_MUON_MIN_VERSION} "
-            "(module `deepspeed.runtime.zero.muon`); got: "
-            f"{e.__class__.__name__}: {e}. "
-            "Install/upgrade deepspeed, e.g. `uv pip install 'deepspeed>=0.20.0'`, "
-            "or run with `--parallel ddp`."
-        ) from e
-    return ZeroMuonWithAuxAdam
 
 
 # recommended optimize config for AdamW:
@@ -67,8 +42,15 @@ class LanguageModel(NanTrapMixin, L.LightningModule):
         optimizer: Literal["adam", "muon"] = "muon",
         optimize_config: OptimizerConfig = None,
         use_gradient_checkpoint: bool = False,
-        use_parallel: bool = True,
-        use_advanced_parallel: bool = False,    # whether parallel like FSDP/ZeRO is used
+        use_parallel: bool = True,              # distributed (multi-GPU) optimizer
+        parallel: str = "ddp",                  # "ddp" | "fsdp"
+        fsdp_reshard_after_forward: Optional[bool] = None,
+        # FSDP2 resharding policy after forward; None = torch default (True for
+        # non-root modules, False for the root). False keeps unsharded params
+        # between forward and backward (skips the backward all-gather, costs
+        # ~full-param extra memory); True resharding maximizes memory saving.
+        # Gradient sync / optimizer state sharding are unaffected: FSDP2 always
+        # reduce-scatters gradients in post-backward and always reshards there.
         nan_dump_dir: Optional[str] = None,     # dir to dump the NaN trigger point; None disables NanTrap
         nan_dump_optimizer: bool = False,       # whether to also save optimizer state on dump (large)
     ):
@@ -87,18 +69,19 @@ class LanguageModel(NanTrapMixin, L.LightningModule):
         self.tokenizer.pad_token = self.tokenizer.eos_token
         self.use_gradient_checkpoint = use_gradient_checkpoint
         self.use_parallel = use_parallel
-        self.use_advanced_parallel = use_advanced_parallel
+        self.parallel = parallel
+        self.fsdp_reshard_after_forward = fsdp_reshard_after_forward
 
         # resume training dataset
         self.pq_idx = 0
         self.rg_idx = None
 
-        # global grad norm cached from the DeepSpeed engine (ZeRO path only, see
-        # `optimizer_step` / `_read_zero_global_grad_norm`); None until the first engine step
-        self._zero_global_grad_norm = None
-
         self.automatic_optimization = True
         self.stream_loss = 0
+        # norms sampled at on_before_optimizer_step (see training_step); None until
+        # the first optimizer step has passed
+        self._last_grad_norm = None
+        self._last_param_norm = None
 
         # NanTrap: capture the first NaN/Inf trigger point (all no-ops when nan_dump_dir is None)
         self._nan_dir = nan_dump_dir
@@ -138,36 +121,15 @@ class LanguageModel(NanTrapMixin, L.LightningModule):
 
         self.stream_loss += loss.item() / self.grad_accum
         if (batch_idx + 1) % self.grad_accum == 0:
-            if self.use_advanced_parallel:
-                # [ZeRO-1/2] DeepSpeed's gradient hooks move p.grad into the flat partition
-                # buffers and clear it during backward (stage_1_and_2.clear_grad_attribute),
-                # so at this boundary every p.grad is None and stacking local grads would
-                # either crash ("stack expects a non-empty TensorList") or report a fake 0.
-                # The global norm is instead read from the DeepSpeed engine, which all-reduces
-                # it inside its own optimizer step; `_read_zero_global_grad_norm` is called
-                # right after that step in `optimizer_step` and cached in
-                # `self._zero_global_grad_norm` (same one-step lag as the DDP path).
-                # NOTE on magnitudes: with ZeRO-1/2 + Muon, DeepSpeed orthogonalizes the
-                # gradient while filling the flat partition ("the gradient already holds the
-                # update", deepspeed muon_optimizer), so the engine's `_global_grad_norm` is
-                # the norm of the Muon-whitened update direction, NOT the raw-grad norm the
-                # DDP path computes. The two are not comparable in magnitude by design; the
-                # engine value is exactly what DeepSpeed uses for overflow/clipping decisions.
-                grad_norm = self._zero_global_grad_norm
-            else:
-                local_grads = [torch.norm(p.grad.detach(), 2) for p in self.model.parameters() if p.grad is not None]
-                if local_grads:
-                    grad_norm = torch.stack(local_grads).pow(2).sum().pow(0.5)
-                else:
-                    # batch 0 (grad_accum=1): Lightning runs training_step before backward,
-                    # so no gradient exists yet and p.grad is all None. Skip the metric for
-                    # this single step instead of crashing ("stack expects a non-empty
-                    # TensorList") or reporting a fake 0.
-                    grad_norm = None
-            param_norm = torch.stack([torch.norm(p.detach(), 2) for p in self.model.parameters()]).float().pow(2).sum().pow(0.5)
-            if grad_norm is not None:
-                self.log('train/grad_norm', grad_norm, on_step=True, prog_bar=False, logger=True, sync_dist=True)
-            self.log('train/param_norm', param_norm, on_step=True, prog_bar=False, logger=True, sync_dist=True)
+            # Norms are sampled in `on_before_optimizer_step` (all four micro-batch
+            # gradients exist there and FSDP2 params are in their sharded state) and
+            # cached for the next accumulation boundary; the first boundary logs
+            # nothing instead of a fake 0. Same one-accumulation-group lag the ZeRO
+            # path had before the migration.
+            if self._last_grad_norm is not None:
+                self.log('train/grad_norm', self._last_grad_norm, on_step=True, prog_bar=False, logger=True, sync_dist=True)
+            if self._last_param_norm is not None:
+                self.log('train/param_norm', self._last_param_norm, on_step=True, prog_bar=False, logger=True, sync_dist=True)
             self.log('train/loss', self.stream_loss, on_step=True, prog_bar=True, logger=True, sync_dist=True)
             if aux_loss is not None:
                 self.log('train/aux_loss', aux_loss, on_step=True, prog_bar=True, logger=True, sync_dist=True)
@@ -177,10 +139,52 @@ class LanguageModel(NanTrapMixin, L.LightningModule):
         self.log('train/rg_idx', self.rg_idx.item(), on_step=True, prog_bar=True, logger=False)
         return loss
 
+    def _local_squared_norm_sums(self):
+        """(param, grad) sums of squared local L2 norms over all parameters.
+
+        Under FSDP2 params/grads are DTensors sharded across ranks, so only the
+        local shard contributes (``.to_local()``). Under DDP they are full
+        replicas. Returns plain tensors so nothing DTensor-typed reaches
+        ``self.log`` / ``sync_dist``.
+        """
+        p2, g2 = None, None
+        for p in self.model.parameters():
+            lp = p.to_local() if hasattr(p, "to_local") else p.detach()
+            v = torch.norm(lp.detach().float(), 2) ** 2
+            p2 = v if p2 is None else p2 + v
+            if p.grad is not None:
+                lg = p.grad.to_local() if hasattr(p.grad, "to_local") else p.grad.detach()
+                v = torch.norm(lg.float(), 2) ** 2
+                g2 = v if g2 is None else g2 + v
+        return p2, g2
+
+    def _reduce_squared_sum(self, x, reduction: str):
+        """All-reduce a sum of squared norms; reduction is 'sum' (FSDP2: shards
+        are disjoint, so the sum is the global value) or 'mean' (DDP: ranks hold
+        identical replicas)."""
+        ws = self.trainer.world_size if self.trainer is not None else 1
+        if ws > 1 and torch.distributed.is_available() and torch.distributed.is_initialized():
+            if reduction == "mean":
+                x = x / ws
+            torch.distributed.all_reduce(x, op=torch.distributed.ReduceOp.SUM)
+        return x
+
     def backward(self, loss, *args, **kwargs):
         loss.backward(*args, **kwargs)
         # NanTrap check 2: check gradients after backward, before grad clip / step
         self._nan_trap("grad")
+
+    def on_before_optimizer_step(self, optimizer):
+        """Sample grad/param norms after the closure's backward (all micro-batch
+        gradients accumulated) and before the optimizer step. Under FSDP2 params
+        and grads are sharded DTensors here, so local norms + a SUM all-reduce
+        give the true global norms; under DDP ranks hold replicas, so MEAN."""
+        p2, g2 = self._local_squared_norm_sums()
+        reduction = "sum" if self.parallel == "fsdp" else "mean"
+        if g2 is not None:
+            self._last_grad_norm = float(self._reduce_squared_sum(g2, reduction).sqrt())
+        if p2 is not None:
+            self._last_param_norm = float(self._reduce_squared_sum(p2, reduction).sqrt())
 
     def optimizer_step(self, epoch, batch_idx, optimizer, optimizer_closure=None):
         # The closure must always be passed: grad clipping and the on_before_optimizer_step hook
@@ -190,40 +194,17 @@ class LanguageModel(NanTrapMixin, L.LightningModule):
         self._nan_trap("weight")
         if self._nan_dir:
             self._nan_window.clear()
-        if self.use_advanced_parallel:
-            # Read DeepSpeed's all-reduced global grad norm right after the engine step and
-            # cache it; training_step logs it at the accumulation boundary. Mirrors what
-            # `engine.get_global_grad_norm()` reports (also mirrored into wandb by
-            # Lightning's deepspeed strategy).
-            self._zero_global_grad_norm = self._read_zero_global_grad_norm()
-
-    def _read_zero_global_grad_norm(self):
-        """Global (all-reduced) grad norm reported by the DeepSpeed engine after its step.
-
-        Returns None when the engine has not produced a norm for the current step
-        (e.g. before the first optimizer step); callers skip logging instead of
-        reporting a fake 0.
-        """
-        engine = getattr(self.trainer.strategy, "model", None) if self.trainer is not None else None
-        if engine is None:
-            return None
-        norm = None
-        if hasattr(engine, "get_global_grad_norm"):
-            norm = engine.get_global_grad_norm()
-        if norm is None:
-            # fallback: the value cached on the ZeRO optimizer wrapper
-            norm = getattr(getattr(engine, "optimizer", None), "_global_grad_norm", None)
-        if norm is None or not torch.is_tensor(norm) and not isinstance(norm, (int, float)):
-            return None
-        return float(norm)
 
     def validation_step(self, batch, idx):
         pass
 
     def on_validation_epoch_end(self):
+        # The full-state-dict gather inside _eval_model_for_rank0 is a collective:
+        # ALL ranks must enter it, even though only rank 0 runs the evaluation.
+        eval_model = self._eval_model_for_rank0() if self.eval_tasks else None
         if self.global_rank == 0 and self.eval_tasks:
             try:
-                self._run_eval_and_log()
+                self._run_eval_and_log(eval_model)
             except Exception:
                 # rank0-only eval must never kill the training run: a failure here (e.g. an
                 # offline HF dataset raising ConnectionError) previously propagated out of
@@ -241,10 +222,35 @@ class LanguageModel(NanTrapMixin, L.LightningModule):
         # training loop
         self.trainer.strategy.barrier()
 
-    def _run_eval_and_log(self):
-        self.model.device = torch.device(f'cuda:{self.global_rank}')
+    def _eval_model_for_rank0(self):
+        """Full (non-DTensor) model copy for rank-0 eval; None on other ranks.
+
+        Under FSDP2 params are DTensors while module/decoding.py captures CUDA
+        decode graphs against plain-tensor weights, so lm_eval / generate run on
+        a freshly built full copy instead of the sharded module. The
+        full-state-dict gather is a collective: every rank must call this.
+        Under DDP this simply returns ``self.model``.
+        """
+        if self.parallel != "fsdp":
+            return self.model
+        from torch.distributed.checkpoint.state_dict import (
+            StateDictOptions,
+            get_model_state_dict,
+        )
+        sd = get_model_state_dict(
+            self.model, options=StateDictOptions(full_state_dict=True, cpu_offload=True)
+        )
+        if self.global_rank != 0:
+            return None
+        eval_model = ModelForCausalLM(self.model.config).to(torch.bfloat16)
+        eval_model.load_state_dict(sd, strict=True)
+        eval_model = eval_model.cuda()
+        eval_model.device = torch.device(f'cuda:{self.global_rank}')
+        return eval_model
+
+    def _run_eval_and_log(self, eval_model):
         model = HFLM(
-            pretrained=self.model,
+            pretrained=eval_model,
             tokenizer=self.tokenizer,
             backend='causal',
             add_bos_token=True,
@@ -304,7 +310,7 @@ class LanguageModel(NanTrapMixin, L.LightningModule):
         state_dict['lr_schedulers'][0]['_schedulers'][1]['T_max'] = 53893
         state_dict['lr_schedulers'][1]['_schedulers'][1]['T_max'] = 53893
     
-    def build_muon_optimizers(self, distributed: bool = True, use_zero: bool = False):    # use deepspeed ZeRO Muon optimizer. Only support single scheduler
+    def build_muon_optimizers(self, distributed: bool = True):    # unified dion Muon for DDP and FSDP2. Only support single scheduler
         peak_lr = self.optimize_config.peak_lr
         optimizer_steps = get_optimizer_steps(
             n_optimize_tokens=self.optimize_tokens,
@@ -324,14 +330,31 @@ class LanguageModel(NanTrapMixin, L.LightningModule):
         )
         validate_param_coverage(self.model, param_groups, uncovered)
 
-        Muon = SingleDeviceMuonWithAuxAdam
-        if distributed:
-            Muon = _load_zero_muon_optimizer() if use_zero else DDPMuonWithAdam
-        optimizer = Muon(param_groups)
+        mesh = self._dion_distributed_mesh() if distributed else None
+        optimizer = DionMuon(
+            param_groups,
+            distributed_mesh=mesh,
+            nesterov=self.optimize_config.muon_nesterov,
+            adjust_lr=self.optimize_config.muon_adjust_lr,
+            use_polar_express=self.optimize_config.muon_use_polar_express,
+        )
         scheduler = create_warmup_cosine_scheduler(
             optimizer=optimizer, warmup_epochs=warmup_steps, total_epochs=optimizer_steps, eta_min=self.optimize_config.min_lr_frac * peak_lr
         )
         return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "step", "frequency": 1}}
+
+    def _dion_distributed_mesh(self):
+        """``distributed_mesh`` for dion optimizers.
+
+        FSDP2: the strategy's 1D DeviceMesh (DTensor params must be sharded over
+        exactly this mesh). DDP: the DDP-wrapped module's process group, falling
+        back to the default WORLD group.
+        """
+        if self.parallel == "fsdp":
+            return self._fsdp_mesh()
+        ddp = self.trainer.strategy.model
+        pg = getattr(ddp, "process_group", None)
+        return pg if pg is not None else torch.distributed.group.WORLD
 
     def build_adam_optimizers(self):
         peak_lr = self.optimize_config.peak_lr
@@ -361,7 +384,37 @@ class LanguageModel(NanTrapMixin, L.LightningModule):
         
     def configure_optimizers(self):
         if self.optimizer == "muon":
-            return self.build_muon_optimizers(distributed=self.use_parallel, use_zero=self.use_advanced_parallel)
+            distributed = self.use_parallel and (self.trainer is None or self.trainer.world_size > 1)
+            return self.build_muon_optimizers(distributed=distributed)
         elif self.optimizer == "adam":
             return self.build_adam_optimizers()
+
+    def configure_model(self):
+        """Apply FSDP2 (torch.distributed.fsdp.fully_shard) sharding under --parallel fsdp.
+
+        Standard FSDP2 recipe: shard every transformer layer, then the input
+        embedding, then the inner model and the root module. Requires the
+        strategy's 1D DeviceMesh, so it is a no-op under DDP.
+        """
+        if self.parallel != "fsdp":
+            return
+        from torch.distributed.fsdp import fully_shard
+
+        # The strategy mesh is 2D ("data_parallel", "tensor_parallel"); with pure
+        # data parallelism (tensor_parallel_size=1) sharding + gradient sync must
+        # run over the data-parallel sub-mesh, NOT the 2D mesh (sharding over the
+        # size-1 tp dim would leave params replicated and gradients unsynced).
+        # dion must receive exactly the same sub-mesh (see _dion_distributed_mesh).
+        mesh = self._fsdp_mesh()
+        raf = self.fsdp_reshard_after_forward
+        kw = {} if raf is None else {"reshard_after_forward": raf}
+        for layer in self.model.model.layers:
+            fully_shard(layer, mesh=mesh, **kw)
+        fully_shard(self.model.model.emb, mesh=mesh, **kw)
+        fully_shard(self.model.model, mesh=mesh, **kw)
+        fully_shard(self.model, mesh=mesh, **kw)
+
+    def _fsdp_mesh(self):
+        """1D data-parallel sub-mesh used for both fully_shard and dion."""
+        return self.trainer.strategy.device_mesh["data_parallel"]
         

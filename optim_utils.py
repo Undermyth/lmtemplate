@@ -97,9 +97,11 @@ class ParamGroupSpec:
         weight_decay: weight decay for this group. ``None`` to inherit
                       the global value.
         betas: Adam / Muon-aux-Adam betas.
-        use_muon: if ``True``, 2D params in this group are marked with
-                  ``p.use_muon = True``.
-        muon_momentum: Muon momentum coefficient (used when ``use_muon=True``).
+        use_muon: if ``True``, 2D params in this group are routed to dion's
+                  orthonormal "muon" algorithm; 1D/3D params always go to its
+                  internal AdamW regardless of this flag.
+        muon_momentum: Muon momentum coefficient (dion ``mu``, used when
+                       ``use_muon=True``).
 
     ``sources`` entries may carry a ``name`` regex filter in addition to
     ``attr``/``dim`` (see :class:`SourceSpec`).
@@ -173,6 +175,10 @@ class OptimizerConfig:
     weight_decay: float = 0.1
     grad_clip: Optional[float] = None
     param_groups: List[ParamGroupSpec] = field(default_factory=list)
+    # dion Muon hyperparameters (per-optimizer, overridable per YAML)
+    muon_nesterov: bool = True
+    muon_adjust_lr: str = "spectral_norm"
+    muon_use_polar_express: bool = True
 
     @classmethod
     def from_yaml(cls, path: str) -> "OptimizerConfig":
@@ -211,6 +217,11 @@ class OptimizerConfig:
                     g.get("muon_momentum"), f"{gname}.muon_momentum", 0.95
                 ),
             ))
+        adjust_lr = d.get("muon_adjust_lr", "spectral_norm")
+        if adjust_lr not in ("spectral_norm", "rms_norm", None):
+            raise ValueError(
+                f"muon_adjust_lr must be one of 'spectral_norm', 'rms_norm', null; got {adjust_lr!r}"
+            )
         return cls(
             peak_lr=_coerce_float(d.get("peak_lr"), "peak_lr", 0.02),
             warmup_ratio=_coerce_float(d.get("warmup_ratio"), "warmup_ratio", 0.005),
@@ -218,6 +229,9 @@ class OptimizerConfig:
             weight_decay=_coerce_float(d.get("weight_decay"), "weight_decay", 0.1),
             grad_clip=_coerce_float(d.get("grad_clip"), "grad_clip", None),
             param_groups=groups,
+            muon_nesterov=bool(d.get("muon_nesterov", True)),
+            muon_adjust_lr=adjust_lr,
+            muon_use_polar_express=bool(d.get("muon_use_polar_express", True)),
         )
 
     def to_dict(self) -> dict:
@@ -233,6 +247,9 @@ class OptimizerConfig:
             "weight_decay": self.weight_decay,
             "grad_clip": self.grad_clip,
             "param_groups": [g.to_dict() for g in self.param_groups],
+            "muon_nesterov": self.muon_nesterov,
+            "muon_adjust_lr": self.muon_adjust_lr,
+            "muon_use_polar_express": self.muon_use_polar_express,
         }
 
 
@@ -363,11 +380,13 @@ def build_param_groups(
         peak_lr: base learning rate (multiplied by ``lr_mult``).
         global_weight_decay: fallback weight decay for groups that set
                              ``weight_decay=None``.
-        optimizer_type: ``"muon"`` or ``"adam"``.
+        optimizer_type: ``"muon"`` (dion Muon + internal AdamW) or ``"adam"``
+                        (plain torch.optim.AdamW).
 
     Returns:
         ``(param_groups, uncovered)`` where *param_groups* is a list of
-        dicts suitable for ``torch.optim.Optimizer`` / Muon constructor,
+        dicts suitable for ``torch.optim.Optimizer`` / the dion ``Muon``
+        constructor,
         and *uncovered* is the set of parameter names that were not
         assigned to any group (empty when coverage is complete).
     """
@@ -437,22 +456,23 @@ def build_param_groups(
             "lr": lr,
         }
 
+        group["weight_decay"] = wd
         if optimizer_type == "muon":
-            group["weight_decay"] = wd
-            group["use_muon"] = spec.use_muon
+            # dion (microsoft/dion) unified optimizer: one optimizer instance
+            # dispatches per group between the orthonormal update (2D matrix
+            # params, algorithm="muon") and its internal AdamW (everything
+            # else, algorithm="adamw"). Works identically under DDP (pass the
+            # process group as distributed_mesh) and FSDP2 (pass the 1D
+            # DeviceMesh), so all parallel backends share one Muon.
             if spec.use_muon:
-                # Muon group: momentum instead of betas
-                group["momentum"] = spec.muon_momentum
-                # Mark params for Muon update
-                for p in filtered:
-                    p.use_muon = True  # type: ignore[attr-defined]
+                group["algorithm"] = "muon"
+                group["mu"] = spec.muon_momentum
             else:
-                # Aux Adam group: betas + eps
-                group["betas"] = spec.betas
-                group["eps"] = 1e-10
+                group["algorithm"] = "adamw"
+                group["beta1"], group["beta2"] = spec.betas
+                group["epsilon"] = 1e-10
         else:
-            # Pure AdamW
-            group["weight_decay"] = wd
+            # Pure AdamW (torch.optim.AdamW)
             group["betas"] = spec.betas
 
         param_groups.append(group)

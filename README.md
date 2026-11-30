@@ -33,8 +33,9 @@ A lightweight and modular training template for language model pre-training and 
 
 ## Dependencies
 
-- **PyTorch** >= 2.0
-- **Lightning** >= 2.0
+- **PyTorch** >= 2.7 (FSDP2 `fully_shard` + DTensor)
+- **Lightning** >= 2.6 (`ModelParallelStrategy`)
+- **dion** (`microsoft/dion`，统一 Muon 实现；`dion==0.1.0` 已验证)
 - **Transformers** >= 4.0
 - **lm_eval** (for evaluation)
 - **flash-attn** (for efficient attention)
@@ -79,11 +80,54 @@ python train.py \
 
 ### Muon Optimizer
 
-This template supports the **Muon** optimizer (Mish et al., 2024) for training. When using Muon:
+Muon 统一使用 **dion**（`microsoft/dion`）的实现：一个优化器实例内部同时承载
+正交更新（`algorithm="muon"`，2D 矩阵参数）与其内置 AdamW（`algorithm="adamw"`，
+其余参数），DDP 与 FSDP 共用同一实现 —— DDP 传 DDP 的 `ProcessGroup`，
+FSDP 传 1D `DeviceMesh`（与 `fully_shard` 完全相同的子网格）。
 
-- Embedding parameters receive 10x higher learning rate
-- LM head parameters receive 0.1x learning rate
-- 2 optimizers are used in parallel
+`muon.yaml` 中可覆盖的 dion 超参（默认值即对齐旧版 official `muon.py`
+数值行为的经验最优组合，见 `parity_fsdp.py`）：
+
+| 键 | 默认 | 说明 |
+|----|------|------|
+| `muon_nesterov` | `true` | Nesterov 动量（与 official MuonWithAuxAdam 一致） |
+| `muon_adjust_lr` | `spectral_norm` | `spectral_norm` / `rms_norm` / `null`（不缩放） |
+| `muon_use_polar_express` | `true` | Newton–Schulz 使用 dion 的 Polar Express 调度 |
+
+分组的语义不变：embedding 10x lr、LM head 0.1x lr、2D 矩阵参数走 muon。
+
+### 并行模式（`--parallel`）
+
+| 模式 | 说明 |
+|------|------|
+| `ddp` | PyTorch DDP，已被大量前期实验验证 |
+| `fsdp` | **FSDP2**（torch `fully_shard` / DTensor，经 Lightning `ModelParallelStrategy`）。替代原 ZeRO-1/2（DeepSpeed）：参数/梯度全分片，显存特性优于 ZeRO-2，且数值行为与 DDP 一致（`parity_fsdp.py` + 短训练 parity 验证 loss / param_norm / grad_norm 轨迹重合） |
+
+说明：
+- FSDP 模式通过 `configure_model()` 应用标准 `fully_shard` 配方（逐层 → embedding → 根模块），分片/梯度同步发生在 `data_parallel` 子网格上；
+- **`--fsdp-reshard-after-forward {auto,true,false}`** 控制 forward 之后参数是否重新分片：
+
+  | 取值 | 语义 | 显存 | 通信 |
+  |------|------|------|------|
+  | `auto`（默认） | 非根模块 forward 后重分片，根模块保持 | 最小 | backward 前多一次逐层 all-gather |
+  | `true` | 所有模块 forward 后重分片 | 最小 | 同上 |
+  | `false` | forward→backward 期间保持全量参数 | 多驻留 ≈ 一份未分片参数（bf16 下 0.4B ≈ 0.8GB） | 省去 backward 的重新 all-gather |
+
+  **注意**：该开关只影响"forward 与 backward 之间"的参数驻留；FSDP2 在 backward 结束
+  后**总是** reduce-scatter 梯度并重分片参数，因此它**不能**复现 ZeRO-2 的
+  "参数/梯度常驻不分片、仅优化器状态分片"的粒度。实测（0.4B、seqlen 2048、mbs 4、
+  4×4090/PCIe）：`false` 相比 `auto` 吞吐反而略低（1.41 vs 1.44 it/s，约 -2%）且
+  显存更高——参数常驻会推迟下一轮 forward all-gather 的预取重叠。在该开关上寻优
+  的收益很小；如需真正的并行粒度选择，见下条。
+- **粒度选择的真实旋钮是网格形状**：`ModelParallelStrategy(data_parallel_size, tensor_parallel_size)`
+  支持 HSDP（`fully_shard` 传 2D mesh → `(Replicate, Shard)`），dion 的 Muon 也支持
+  （把 shard 子网格传给优化器）。但就本项目的目标规模（1.3B / 4×H100）而言，
+  **DDP 本身就完全放得下**（参数+梯度+muon 动量 bf16 共 ~8GB + 激活），且是数值行为
+  已被前期实验充分验证、通信量最小的路径；FSDP2 的价值在于更大模型时的显存余量与
+  统一的实现栈，而非 1.3B 规模下的必需品。
+- 中途 eval（lm_eval / niah generate）在 FSDP 模式下会先在 rank0 物化一份全量模型副本再评测（CUDA-graph decode 引擎只支持普通 Tensor 权重）；
+- ZeRO 的 `--offload-optimizer` 在 FSDP 模式下不可用（会直接报错）；muon + `--grad-clip` 在两种模式下均可用（`torch.nn.utils.clip_grad_norm_` 原生支持 DTensor 梯度）。
+- 数值一致性校验工具：`python -m torch.distributed.run --standalone --nproc_per_node=4 parity_fsdp.py`。
 
 ### Checkpointing
 
@@ -98,13 +142,14 @@ python train.py ... \
     --resume-checkpoint /path/to/checkpoints/0-1000.ckpt
 ```
 
-- **DDP 模式**的检查点是单个 `.ckpt` 文件，直接传文件路径；
-- **DeepSpeed（`--parallel zero1/zero2`）模式**的检查点是一个目录（包含 `checkpoint/` 分片子目录），传目录路径。
+- **DDP / FSDP 模式**的检查点都是单个 `.ckpt` 文件（FSDP 保存时在 rank0 物化全量 state_dict），直接传文件路径；
+- 旧版 ZeRO（DeepSpeed）检查点目录型格式已随 `--parallel zero1/zero2` 一并移除，
+  不再支持读取或续训。
 
 #### Auto-resume to the latest checkpoint
 
 用保留字 `latest` 让脚本自动扫描 `--checkpoint-dir`，找到其中**最新**的检查点并继续训练
-（同时兼容 DDP 的单文件 `.ckpt` 与 DeepSpeed 的目录型检查点）：
+（自动扫描目录中的单文件 `.ckpt`）：
 
 ```bash
 python train.py ... \
@@ -218,9 +263,7 @@ Behavior and safety:
 - Checkpoints are self-describing: `on_save_checkpoint` stores `model_config`
   in every Lightning checkpoint, so `test.py` rebuilds the matching config
   automatically (precedence: explicit `--model-config` > checkpoint metadata >
-  `model_0.4b.yaml` fallback with a printed notice). DeepSpeed checkpoint
-  directories carry no such metadata — pass `--model-config` explicitly for
-  them at scales other than 0.4B. A scale mismatch still fails loudly at the
-  strict state-dict load.
+  `model_0.4b.yaml` fallback with a printed notice). A scale mismatch still
+  fails loudly at the strict state-dict load.
 - NanTrap dumps keep working unchanged: `meta.json` records the dataclass as a
   dict and `reproduce_nan.py` rebuilds it directly.

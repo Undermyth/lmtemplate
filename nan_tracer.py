@@ -49,9 +49,17 @@ class NanTrapTriggered(RuntimeError):
     """Raised once the first NaN/Inf is caught; train.py catches it, prints the dump location, and exits."""
 
 
+def _local_finite(t: "torch.Tensor") -> bool:
+    """isfinite check that works for both plain tensors and FSDP2 DTensors
+    (only the local shard lives on this rank; non-finiteness is rank-global
+    anyway because _nan_trap coordinates across ranks)."""
+    local = t.to_local() if hasattr(t, "to_local") else t
+    return bool(torch.isfinite(local).all())
+
+
 def params_finite(module: torch.nn.Module) -> bool:
     return all(
-        torch.isfinite(p).all()
+        _local_finite(p)
         for p in module.parameters()
         if p.dtype.is_floating_point
     )
@@ -59,7 +67,7 @@ def params_finite(module: torch.nn.Module) -> bool:
 
 def grads_finite(module: torch.nn.Module) -> bool:
     return all(
-        torch.isfinite(p.grad).all()
+        _local_finite(p.grad)
         for p in module.parameters()
         if p.grad is not None
     )
@@ -159,7 +167,7 @@ class NanTrapMixin:
         if kind == "grad":
             bad_names = [
                 n for n, p in self.model.named_parameters()
-                if p.grad is not None and not bool(torch.isfinite(p.grad).all())
+                if p.grad is not None and not _local_finite(p.grad)
             ]
             if bad_names:
                 bad = True
@@ -201,7 +209,12 @@ class NanTrapMixin:
         dump_dir.mkdir(parents=True, exist_ok=True)
 
         # 1) weights W_k (CPU copy) -- the weights used by the NaN-triggering forward, not yet polluted by step
-        sd = {k: v.detach().cpu() for k, v in self.model.state_dict().items()}
+        # FSDP2 state_dict holds DTensors: gather each to a full CPU tensor (a collective,
+        # safe here because _nan_trap already synchronized all ranks before dumping).
+        sd = {
+            k: (v.full_tensor().detach().cpu() if hasattr(v, "full_tensor") else v.detach().cpu())
+            for k, v in self.model.state_dict().items()
+        }
         _atomic_save(sd, dump_dir / "model.pt")
 
         # 2) all micro-batch samples in the current grad-accum window (the trigger sample is usually the last one)
