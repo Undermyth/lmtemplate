@@ -48,6 +48,7 @@ parser.add_argument("--nan-dump-optimizer", action="store_true",
                     help="Also dump optimizer state on NaN (can be several GB; usually not needed)")
 
 # parallelism settings & infra optimization options
+parser.add_argument("--no-full-bf16", action="store_false")
 parser.add_argument("--parallel", type=str, default="ddp", choices=["ddp", "fsdp"])
 parser.add_argument("--gradient-checkpoint", action="store_true")
 parser.add_argument("--offload-optimizer", action="store_true")
@@ -92,7 +93,10 @@ args.resume_checkpoint = resolve_resume_checkpoint(args.resume_checkpoint, args.
 tokenizer = AutoTokenizer.from_pretrained(args.tokenizer_name, legacy=False)
 
 config = load_model_config(args.model_config)
-model = ModelForCausalLM(config).to(torch.bfloat16)
+model = ModelForCausalLM(config)
+
+if args.full_bf16:
+    model = model.to(torch.bfloat16)
 
 @rank_zero_only
 def log_config_and_model():
