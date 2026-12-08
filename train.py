@@ -48,7 +48,7 @@ parser.add_argument("--nan-dump-optimizer", action="store_true",
                     help="Also dump optimizer state on NaN (can be several GB; usually not needed)")
 
 # parallelism settings & infra optimization options
-parser.add_argument("--no-full-bf16", action="store_false")
+parser.add_argument("--no-full-bf16", dest="full_bf16", default=True, action="store_false")
 parser.add_argument("--parallel", type=str, default="ddp", choices=["ddp", "fsdp"])
 parser.add_argument("--gradient-checkpoint", action="store_true")
 parser.add_argument("--offload-optimizer", action="store_true")
@@ -96,6 +96,7 @@ config = load_model_config(args.model_config)
 model = ModelForCausalLM(config)
 
 if args.full_bf16:
+    print("[model] full bf16 is enabled")
     model = model.to(torch.bfloat16)
 
 @rank_zero_only
