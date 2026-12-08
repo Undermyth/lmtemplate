@@ -25,7 +25,7 @@
 peak_lr: 0.02
 warmup_ratio: 0.005
 min_lr_frac: 0.001
-weight_decay: 0.1
+weight_decay: 0.01
 grad_clip: null          # null 表示不使用 gradient clipping
 
 # --- dion Muon 超参（可选；不写时使用以下默认值） ---
@@ -46,7 +46,7 @@ param_groups:
   - name: "embedding"
     source: "embedding"
     lr_mult: 10.0
-    weight_decay: 0.01        # null = use global weight_decay
+    weight_decay: 0.001        # null = use global weight_decay
     betas: [0.9, 0.95]
     use_muon: false
 
