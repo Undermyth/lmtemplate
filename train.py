@@ -40,6 +40,9 @@ parser.add_argument("--eval-per-checkpoint", type=int, default=2)   # evaluate n
 parser.add_argument("--val-sanity", action="store_true")
 parser.add_argument("--eval-tasks", type=str, default=None, help="Comma-separated list of eval tasks, e.g., arc_challenge,arc_easy,lambada_openai")
 parser.add_argument("--dry-run", action="store_true")
+parser.add_argument("--max-steps", type=int, default=-1,
+                    help="Stop after N optimizer steps (-1 = no limit). For fixed-length "
+                         "throughput measurements; does not affect normal training.")
 parser.add_argument("--nan-dump-dir", type=str, default=None,
                     help="Directory to dump the NaN trigger point. When set, NanTrap captures the first "
                          "non-finite loss/gradient/weight, saves (model weights + sample window + RNG + metadata) "
@@ -52,6 +55,11 @@ parser.add_argument("--no-full-bf16", dest="full_bf16", default=True, action="st
 parser.add_argument("--parallel", type=str, default="ddp", choices=["ddp", "fsdp"])
 parser.add_argument("--gradient-checkpoint", action="store_true")
 parser.add_argument("--offload-optimizer", action="store_true")
+parser.add_argument("--prefetch-batches", type=int, default=4,
+                    help="Batches kept ready ahead of the training step by the data "
+                         "prefetch thread (data/prefetch.py), overlapping parquet reads "
+                         "and tokenization with forward/backward. 0 disables prefetching "
+                         "(the loader then runs inline in the training thread).")
 parser.add_argument("--fsdp-reshard-after-forward", type=str, default="auto",
                     choices=["auto", "true", "false"],
                     help="FSDP2 parameter resharding policy after forward (fsdp only). "
@@ -259,6 +267,7 @@ model = LanguageModel(
     else (args.fsdp_reshard_after_forward == "true"),
     nan_dump_dir=args.nan_dump_dir,
     nan_dump_optimizer=args.nan_dump_optimizer,
+    prefetch_batches=args.prefetch_batches,
     eval_tasks=args.eval_tasks.split(",") if args.eval_tasks else [],
 )
 
@@ -347,6 +356,7 @@ if args.offload_optimizer:
 
 trainer = L.Trainer(
     max_epochs=1,
+    max_steps=args.max_steps,
     accelerator="gpu",
     devices=args.ngpus,
     strategy=strategy,

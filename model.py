@@ -53,6 +53,8 @@ class LanguageModel(NanTrapMixin, L.LightningModule):
         # reduce-scatters gradients in post-backward and always reshards there.
         nan_dump_dir: Optional[str] = None,     # dir to dump the NaN trigger point; None disables NanTrap
         nan_dump_optimizer: bool = False,       # whether to also save optimizer state on dump (large)
+        prefetch_batches: int = 4,              # batches kept ready by the data prefetch
+                                                # thread; 0 disables prefetching
     ):
         super().__init__()
         self.model = model
@@ -71,6 +73,7 @@ class LanguageModel(NanTrapMixin, L.LightningModule):
         self.use_parallel = use_parallel
         self.parallel = parallel
         self.fsdp_reshard_after_forward = fsdp_reshard_after_forward
+        self.prefetch_batches = prefetch_batches
 
         # resume training dataset
         self.pq_idx = 0
@@ -93,11 +96,16 @@ class LanguageModel(NanTrapMixin, L.LightningModule):
         if stage == 'fit' or stage is None:
             ddp_rank = self.global_rank
             world_size = self.trainer.world_size
-            self.train_dataset = StreamingParquet(self.parquet_path, self.batch_size, self.seq_len, self.tokenizer, ddp_rank=ddp_rank, world_size=world_size, split='train')
+            self.train_dataset = StreamingParquet(self.parquet_path, self.batch_size, self.seq_len, self.tokenizer, ddp_rank=ddp_rank, world_size=world_size, split='train', prefetch_batches=self.prefetch_batches)
             # self.test_dataset = StreamingParquet(self.parquet_path, self.batch_size, self.seq_len, self.tokenizer, ddp_rank=ddp_rank, world_size=world_size, split='test')
         
     def train_dataloader(self):
-        return DataLoader(self.train_dataset, batch_size=1)    # distributed sampling and batching done within StreamingParquet
+        # num_workers stays 0 on purpose: the parquet+tokenizer work per batch is
+        # overlapped by the dataset's own prefetch thread (data/prefetch.py), which
+        # keeps the checkpointable (pq_idx, rg_idx) cursor in this process instead of
+        # splitting it across worker processes. Lightning's "does not have many
+        # workers" speed hint is expected and not actionable here.
+        return DataLoader(self.train_dataset, batch_size=1, num_workers=0)    # distributed sampling and batching done within StreamingParquet
 
     def val_dataloader(self):
          # return DataLoader(self.test_dataset, batch_size=1)    # dummy

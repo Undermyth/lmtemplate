@@ -6,6 +6,11 @@ import pyarrow.parquet as pq
 import torch
 from torch.utils.data import IterableDataset
 
+try:  # imported as ``data.stream_parquet`` (train.py / test.py)
+    from .prefetch import PrefetchIterator
+except ImportError:  # run as a plain script with the repo root on sys.path
+    from data.prefetch import PrefetchIterator
+
 def is_ddp():
     # TODO is there a proper way
     return int(os.environ.get('RANK', -1)) != -1
@@ -44,7 +49,9 @@ class StreamingParquet(IterableDataset):
         tokenizer_batch_size: int = 128,    # just for tokenizer efficiency, will not influence training batch size
         tokenizer_threads: int = 8,
         split: str = 'train',
-        state_dict: Optional[Dict[str, int]] = None
+        state_dict: Optional[Dict[str, int]] = None,
+        prefetch_batches: int = 4,          # ready-made batches kept ahead by the
+                                            # prefetch thread; 0 disables prefetching
     ):
         super().__init__()
         self.parquet_dir = parquet_dir
@@ -62,21 +69,28 @@ class StreamingParquet(IterableDataset):
 
         self.ddp_rank = ddp_rank
         self.world_size = world_size
-        self.inf_batch_document_iterator = self.document_batches()
+        self.prefetch_batches = prefetch_batches
+        # NOTE: the document iterator is deliberately *not* stored on the instance.
+        # It used to live here (`self.inf_batch_document_iterator`), which made every
+        # iterator created from this dataset share one underlying generator: calling
+        # `iter(dataset)` twice (dataloader re-open, a probe pass, DataLoader with
+        # num_workers>0) then raised "generator already executing" or silently
+        # duplicated data. Each `__iter__` now owns its own document stream.
 
     def load_state_dict(self, state_dict: Dict[str, int]):
         self.pq_idx = state_dict['pq_idx']
         self.rg_idx = state_dict['rg_idx']
         print(f'[streaming parquet] start loader at pq_idx = {self.pq_idx}, rg_idx = {self.rg_idx}')
-        self.inf_batch_document_iterator = self.document_batches()  # re-create generator with new resume state
-                
-    def document_batches(self):
+        # No generator to rebuild: `__iter__` reads this cursor when it is called.
+
+    def document_batches(self, start_pq_idx: Optional[int] = None,
+                         start_rg_idx: Optional[int] = None):
         parquet_paths = list_parquet_files(self.parquet_dir)
         parquet_paths = parquet_paths[:-1] if self.split == "train" else parquet_paths[-1:]
         if len(parquet_paths) == 0:
             raise RuntimeError(f'No parquet files found in {self.parquet_dir}')
-        resume_pq_idx = self.pq_idx
-        resume_rg_idx = self.rg_idx
+        resume_pq_idx = self.pq_idx if start_pq_idx is None else start_pq_idx
+        resume_rg_idx = self.rg_idx if start_rg_idx is None else start_rg_idx
         pq_idx = resume_pq_idx # we kick off parquet files at the resume index (or by default just 0)
         while True: # iterate infinitely (multi-epoch)
             # If we've exhausted known files, re-scan for new ones
@@ -118,6 +132,20 @@ class StreamingParquet(IterableDataset):
                 
 
     def __iter__(self):
+        # The resume cursor is consumed by exactly one iterator: a second iterator
+        # on the same dataset (another epoch) must continue from the stream, not
+        # re-apply the checkpoint's row-group offset and skip data again.
+        start_pq_idx, start_rg_idx = self.pq_idx, self.rg_idx
+        self.rg_idx = None
+        source = self._token_batches(start_pq_idx, start_rg_idx)
+        if self.prefetch_batches > 0:
+            # See data/prefetch.py: one producer thread overlaps parquet reads and
+            # tokenization with the training step. Batches, their order and their
+            # state dicts are unchanged; num_workers stays 0 (see train_dataloader).
+            return PrefetchIterator(source, depth=self.prefetch_batches)
+        return source
+
+    def _token_batches(self, start_pq_idx: Optional[int], start_rg_idx: Optional[int]):
         # Now emit batches of tokens.
         needed_tokens = self.batch_size * self.seq_len + 1 # +1 is because we also need the target at the last token
         # get the tokenizer and the bos token
@@ -125,10 +153,12 @@ class StreamingParquet(IterableDataset):
         bos_token = self.tokenizer.bos_token
         # scratch buffer holds the tokens for one iteration
         token_buffer = deque() # we stream tokens on the right and pop from the left
+        # per-iterator document stream: never shared between iterators (see __init__)
+        doc_iterator = self.document_batches(start_pq_idx, start_rg_idx)
         while True:
             # Accumulate enough tokens for one iteration before yielding.
             while len(token_buffer) < needed_tokens:
-                doc_batch, (pq_idx, rg_idx) = next(self.inf_batch_document_iterator)
+                doc_batch, (pq_idx, rg_idx) = next(doc_iterator)
                 # token_lists = self.tokenizer.encode(doc_batch, prepend=bos_token, num_threads=self.tokenizer_threads)
                 token_lists = self.tokenizer(doc_batch, add_special_tokens=True).input_ids
                 for tokens in token_lists:
