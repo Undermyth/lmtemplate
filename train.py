@@ -52,6 +52,12 @@ parser.add_argument("--nan-dump-optimizer", action="store_true",
 
 # parallelism settings & infra optimization options
 parser.add_argument("--no-full-bf16", dest="full_bf16", default=True, action="store_false")
+parser.add_argument("--precision", type=str, default="auto",
+                    choices=["auto", "32-true", "bf16-mixed", "bf16-true"],
+                    help="Lightning precision plugin. 'auto' (default): 32-true when the network is "
+                         "built in full bf16 (default), bf16-mixed with --no-full-bf16. Autocast on an "
+                         "already-bf16 model costs ~12% throughput and ~13 GiB (see PERF_PLAN.md §2); "
+                         "override only for ablation.")
 parser.add_argument("--parallel", type=str, default="ddp", choices=["ddp", "fsdp"])
 parser.add_argument("--gradient-checkpoint", action="store_true")
 parser.add_argument("--offload-optimizer", action="store_true")
@@ -354,13 +360,34 @@ else:
 if args.offload_optimizer:
     raise RuntimeError("--offload-optimizer is a ZeRO-only option; it is not supported with --parallel fsdp")
 
+# Numeric precision.
+#
+# With `full_bf16` (the default) the model, its activations and its gradients are
+# already bf16 -- modeling.py casts the whole network once at build time -- so an
+# autocast plugin has nothing left to convert. Keeping `precision="bf16-mixed"`
+# on top of an already-bf16 model only wraps every op in autocast, which promotes
+# a few ops (softplus in the gate branch, ...) back to fp32 and inserts
+# bf16<->fp32 casts around them. Measured cost of that wrapper at mbs=16/accum=8
+# on 2 GPUs: +105 ms per micro-batch (+12.5% step time) and +13 GiB peak memory,
+# i.e. it is the whole difference between the 844 ms/micro-batch bare-loop
+# forward/backward and the 953 ms observed through Lightning (see
+# PERF_PLAN.md section 2 and perf/bench2.py --autocast).
+#
+# "32-true" is used as "do not touch my dtypes": the model keeps the bf16 that
+# modeling.py gave it, no autocast, no input conversion, no per-forward
+# torch.set_default_dtype switch (which `bf16-true` would install). Only when the
+# network is deliberately left in fp32 (`--no-full-bf16`) does autocast still do
+# the mixed-precision work.
+precision = args.precision if args.precision != "auto" else (
+    "32-true" if args.full_bf16 else "bf16-mixed")
+
 trainer = L.Trainer(
     max_epochs=1,
     max_steps=args.max_steps,
     accelerator="gpu",
     devices=args.ngpus,
     strategy=strategy,
-    precision="bf16-mixed",
+    precision=precision,
     callbacks=[checkpoint_callback, prog_callback, lr_monitor],
     logger=logger,
     log_every_n_steps=20,
