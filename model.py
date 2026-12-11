@@ -240,20 +240,27 @@ class LanguageModel(NanTrapMixin, L.LightningModule):
         Under DDP this simply returns ``self.model``.
         """
         if self.parallel != "fsdp":
-            return self.model
-        from torch.distributed.checkpoint.state_dict import (
-            StateDictOptions,
-            get_model_state_dict,
-        )
-        sd = get_model_state_dict(
-            self.model, options=StateDictOptions(full_state_dict=True, cpu_offload=True)
-        )
-        if self.global_rank != 0:
-            return None
-        eval_model = ModelForCausalLM(self.model.config).to(torch.bfloat16)
-        eval_model.load_state_dict(sd, strict=True)
-        eval_model = eval_model.cuda()
-        eval_model.device = torch.device(f'cuda:{self.global_rank}')
+            eval_model = self.model
+        else:
+            from torch.distributed.checkpoint.state_dict import (
+                StateDictOptions,
+                get_model_state_dict,
+            )
+            sd = get_model_state_dict(
+                self.model, options=StateDictOptions(full_state_dict=True, cpu_offload=True)
+            )
+            if self.global_rank != 0:
+                return None
+            eval_model = ModelForCausalLM(self.model.config).to(torch.bfloat16)
+            eval_model.load_state_dict(sd, strict=True)
+            eval_model = eval_model.cuda()
+        # lm_eval's HFLM does `self._device = self._model.device` for an
+        # already-built model, but a plain nn.Module has no `device` attribute
+        # (transformers' PreTrainedModel exposes it as a property). It must be
+        # set on BOTH backends: this used to live inside the FSDP-only branch,
+        # so under --parallel ddp HFLM raised AttributeError and the caught
+        # exception turned every mid-training eval into NaN placeholders.
+        eval_model.device = self.device
         return eval_model
 
     def _run_eval_and_log(self, eval_model):
